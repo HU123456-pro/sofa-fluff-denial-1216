@@ -1,5 +1,7 @@
 # I solemnly swear
 
+Follow the loose thread above the raised paw. A scrap of the cushion cover is still caught between two toes.
+
 One paw up, eyes on the ceiling, and enough stuffing for a powdered wig. The close crop puts the witness directly above the evidence, a coral cushion with its stitching pulled loose.
 
 Run `node main.ts` with Node.js 22 to write `/output/entry.png`. For a local preview, run `PREVIEW_DIR=. node main.ts`.
