@@ -1,181 +1,214 @@
-import {deflateSync} from 'node:zlib'
-import {mkdirSync,writeFileSync} from 'node:fs'
-const S=3,N=1024*S, canvas=new Uint32Array(N*N)
-function fill(points,color){
-  let lo=N,hi=0, edges=[]
-  for(let i=0;i<points.length;i++){
-    let [x,y]=points[i], [u,v]=points[(i+1)%points.length]
-    if(y===v)continue
-    lo=Math.min(lo,y*S);hi=Math.max(hi,y*S)
-    edges.push([Math.min(y,v)*S,Math.max(y,v)*S,x*S,y*S,(u-x)/(v-y)])
+const {mkdirSync,writeFileSync} = require('node:fs')
+const {crc32,deflateSync} = require('node:zlib')
+
+const S=3, W=1024*S, pixels=new Uint8ClampedArray(W*W*3)
+const {sin,cos,PI,ceil,min,max}=Math
+let seed=71
+function random(){seed=seed*16807%2147483647;return seed/2147483647}
+function rgb(c){return [c>>16,(c>>8)&255,c&255]}
+
+// Intersect each scanline with the contour and fill alternating spans.
+function shape(c,p,opacity=1){
+  const stops=Array.isArray(c)?c:[c,c]
+  const colors=stops.map(rgb)
+  let lo=Infinity,hi=-Infinity
+  const spans=[]
+  for(let i=0,j=p.length-2;i<p.length;j=i,i+=2){
+    let x=p[j]*S,y=p[j+1]*S,u=p[i]*S,v=p[i+1]*S
+    if(y>v){[x,u]=[u,x];[y,v]=[v,y]}
+    lo=min(lo,y); hi=max(hi,v)
+    for(let r=max(0,ceil(y-.5));r<min(W,v-.5);r++)
+      (spans[r]??=[]).push(x+(u-x)*(r+.5-y)/(v-y))
   }
-  for(let row=Math.max(0,Math.ceil(lo));row<Math.min(N,hi);row++){
-    let xs=[]
-    for(let [a,b,x,y,k] of edges)if(row>=a&&row<b)xs.push(Math.round(x+(row-y)*k))
+  spans.forEach((xs,y)=>{
     xs.sort((a,b)=>a-b)
-    for(let j=1;j<xs.length;j+=2){
-      let l=Math.max(0,xs[j-1]),r=Math.min(N,xs[j])
-      if(l<r)canvas.fill(color,row*N+l,row*N+r)
+    const t=(y+.5-lo)/(hi-lo)*(colors.length-1),k=Math.floor(t)
+    const [a,b,d]=colors[k].map((v,i)=>v+(colors[k+1][i]-v)*(t-k))
+    for(let n=0;n<xs.length;n+=2){
+      let i=(y*W+max(0,ceil(xs[n]-.5)))*3
+      const end=(y*W+min(W,ceil(xs[n+1]-.5)))*3
+      for(;i<end;i+=3){
+        pixels[i]+=(a-pixels[i])*opacity
+        pixels[i+1]+=(b-pixels[i+1])*opacity
+        pixels[i+2]+=(d-pixels[i+2])*opacity
+      }
+    }
+  })
+}
+function oval(c,x,y,w,h=w,angle=0,alpha=1){
+  const p=[],steps=max(20,ceil(Math.sqrt(max(w,h))*7))
+  for(let i=0;i<steps;i++){
+    const a=i*2*PI/steps,u=w*cos(a),v=h*sin(a)
+    p.push(x+u*cos(angle)-v*sin(angle),y+u*sin(angle)+v*cos(angle))
+  }
+  shape(c,p,alpha)
+}
+function box(c,x,y,w,h,r=0){
+  const p=[]
+  for(let i=0;i<4;i++)for(let j=0;j<=22;j++){
+    const a=(i+j/22)*PI/2
+    p.push(x+(i===0||i===3?w-r:r)+r*cos(a),y+(i<2?h-r:r)+r*sin(a))
+  }
+  shape(c,p)
+}
+function line(c,w,...p){
+  for(let i=0;i<p.length;i+=2){
+    let x=p[i],y=p[i+1]
+    oval(c,x,y,w/2)
+    if(i){
+      let u=p[i-2],v=p[i-1],a=Math.atan2(y-v,x-u),dx=w*sin(a)/2,dy=-w*cos(a)/2
+      shape(c,[x+dx,y+dy,u+dx,v+dy,u-dx,v-dy,x-dx,y-dy])
     }
   }
 }
-function oval(x,y,a,b,c,w=0,angle=0){
-  const co=Math.cos(angle),si=Math.sin(angle)
-  function ring(d,col){
-    let p=[]
-    for(let i=0;i<64;i++){
-      let u=(a+d)*Math.cos(i*Math.PI/32),v=(b+d)*Math.sin(i*Math.PI/32)
-      p.push([x+u*co-v*si,y+v*co+u*si])
-    }
-    fill(p,col)
+function smooth(c,...p){
+  const q=[],n=p.length
+  for(let i=0;i<n;i+=2)for(let j=0;j<20;j++)for(let h=i;h<=i+1;h++){
+    const a=p[(h+n-2)%n],b=p[h],d=p[(h+2)%n],e=p[(h+4)%n],t=j/20
+    q.push(b+.5*t*(d-a+t*(2*a-5*b+4*d-e+t*(3*b-a-3*d+e))))
   }
-  if(w)ring(w,ink)
-  ring(0,c)
+  shape(c,q)
 }
-// Each group after the starting point is a quadratic control and endpoint.
-function path(c,w,x,y,...args){
-  let pts=[[x,y]]
-  for(let i=0;i<args.length;i+=4){
-    let [a,b,u,v]=args.slice(i,i+4)
-    for(let j=1;j<=20;j++){
-      let t=j/20,h=1-t
-      pts.push([h*h*x+2*h*t*a+t*t*u,h*h*y+2*h*t*b+t*t*v])
-    }
-    x=u;y=v
-  }
-  if(c!==null)fill(pts,c)
-  if(w)for(let i=1;i<pts.length;i++){
-    let [a,b]=pts[i-1],[u,v]=pts[i],k=w/(Math.hypot(u-a,v-b)||1)
-    let dx=(b-v)*k,dy=(u-a)*k
-    fill([[a+dx,b+dy],[u+dx,v+dy],[u-dx,v-dy],[a-dx,b-dy]],ink)
-    oval(u,v,w,w,ink)
-  }
-}
-function save(){
-  const raw=Buffer.alloc(3073*1024)
-  for(let y=0;y<1024;y++)for(let x=0;x<1024;x++){
-    let r=0,g=0,b=0
-    for(let j=0;j<S;j++)for(let i=0;i<S;i++){
-      let v=canvas[(y*S+j)*N+x*S+i]
-      r+=v>>16;g+=v>>8&255;b+=v&255
-    }
-    let p=y*3073+1+x*3
-    raw[p]=r/9;raw[p+1]=g/9;raw[p+2]=b/9
-  }
-  function word(n){let b=Buffer.alloc(4);b.writeUInt32BE(n>>>0);return b}
-  function chunk(name,data){
-    const bytes=Buffer.concat([Buffer.from(name),data])
-    let crc=-1
-    for(let b of bytes){
-      crc^=b
-      for(let i=0;i<8;i++)crc=(crc>>>1)^((crc&1)?0xedb88320:0)
-    }
-    return Buffer.concat([word(data.length),bytes,word(~crc)])
-  }
-  const header=Buffer.concat([word(1024),word(1024),Buffer.from([8,2,0,0,0])])
-  const dir=process.env.PREVIEW_DIR||'/output'
-  mkdirSync(dir,{recursive:true})
-  writeFileSync(dir+'/entry.png',Buffer.concat([Buffer.from('89504e470d0a1a0a','hex'),
-    chunk('IHDR',header),chunk('IDAT',deflateSync(raw)),chunk('IEND',Buffer.alloc(0))]))
+function star(c,x,y,r){
+  shape(c,[x,y-r,x+r*.19,y-r*.21,x+r*.8,y,x+r*.19,y+r*.21,x,y+r,x-r*.19,y+r*.21,x-r*.8,y,x-r*.19,y-r*.21])
 }
 
-const ink=0x401e2a,fur=0xffbd48,light=0xffe5a1,amber=0xca5923,snow=0xfffff8
-const line=(...p)=>path(null,6,...p)
-canvas.fill(0x88d9d6)
-path(0xc83c52,7,-40,338,432,172,1060,177,1044,612,1050,1070,490,1200,-42,1050)
-for(let i=0;i<5;i++){
- const x=i*274-26
- path(null,4,x,270-x*.08,x+48,539,x+60,719)
- oval(x+27,462,15,19,0x932e48,5)
+const ink=0x4d2630,gold=[0xffe190,0xffb746,0xd57723],light=[0xfff0b9,0xffce71,0xea8e31]
+const white=0xfffcf0,shadow=0xb35224
+box([0xf99969,0xffd683,0xffebbd],0,0,1024,1024)
+for(let x=0;x<1024;x+=72)box(0xffbe7a,x,0,4,355)
+box(0xaa493a,43,-83,236,267,9)
+box(0xffecbe,56,-72,210,242)
+box([0x64beba,0xffdc91],74,-50,174,202)
+oval(0xfff7c4,128,45,31)
+shape(0x348986,[74,114,133,73,164,97,210,61,248,87,248,152,74,152])
+line(0x81403c,14,919,103,919,340)
+shape(0xfff0ab,[841,51,987,51,1041,214,795,214])
+oval(0xffcb73,919,214,124,17)
+box([0x195065,0x12314b],-27,291,1090,670,127)
+for(let x of [-98,318,734]){
+  box([0x91dfc2,0x359996,0x1d5c70],x,298,405,400,69)
+  for(let u of [x+90,x+300]){
+    oval(0x75c6ad,u,466,15)
+    oval(0x226c76,u,461,14)
+  }
 }
-oval(160,923,345,256,0xfc7964,9)
-oval(957,954,379,288,0xfb7360,9)
-function wool(x,y,r){
- oval(x,y,r,r*.72,0xc7dbea)
- for(let k=0;k<7;k++){
-   let a=k*6.28/7
-   oval(x+r*.71*Math.cos(a),y+r*.51*Math.sin(a),r*(.36+k%3*.07),r*.39,0xc7dbea)
- }
- for(let k=0;k<7;k++){
-   let a=k*6.28/7
-   oval(x+r*.67*Math.cos(a),y+r*(.5*Math.sin(a)-.13),r*(.36+k%3*.07),r*.39,snow)
- }
- oval(x,y-r*.13,r*.72,r*.51,snow)
+box([0x77ceb2,0x45a3a0,0x14455c],-8,670,1040,266,68)
+line(0x6dc2ad,7,0,886,1024,886)
+box(0xcb6353,0,960,1024,64)
+function puff(x,y,r){
+  oval(0xb6c8db,x,y+r*.2,r,r*.66)
+  for(let i=0;i<8;i++){
+    let a=i*PI/4
+    oval([white,white,0xdee1eb],x+r*.66*cos(a),y+r*.42*sin(a),r*(.32+.24*random()))
+  }
+  oval([white,white,0xe7e6ed],x,y,r*.83,r*.52)
+  for(let i=0;i<5;i++){
+    let a=i*1.256+r
+    oval(white,x+cos(a)*r*.95,y+sin(a)*r*.78,r*.12,r*.07,a)
+  }
 }
-for(let j=0;j<20;j++)wool(j*55,731+57*Math.cos(j*4),92)
-for(let j=0;j<26;j++)wool((j*j*73+61)%1040,j*26,9+j%3*12)
-// Chest and sash
-oval(598,880,322,403,fur,9)
-path(light,0,400,620,370,784,469,848,443,813,468,796,495,894,627,953,597,902,615,868,746,898,780,616)
-path(0x007777,8,352,547,582,655,831,522,845,608,801,670,746,767,593,809,408,748,352,547)
-// Pendulous ears
-path(amber,9,417,192,219,124,166,439,101,684,303,583,431,475,417,192)
-path(amber,9,751,146,957,73,970,424,977,592,835,519,780,479,751,146)
-path(fur,9,301,407,272,113,570,106,846,58,853,375,941,600,621,664,266,677,301,407)
-for(let [x,y] of [[452,348],[717,323]]){
- oval(x,y,49,61,snow,6,.12)
- oval(x+15,y-12,32,44,ink)
- oval(x+24,y-34,11,12,snow)
- oval(x+5,y-2,5,5,snow)
+for(let i=0;i<38;i++)puff(random()*1024,670+random()*157,24+random()*62)
+oval(0x154557,566,820,334,53,0,.62)
+// Tail and haunches
+smooth(gold,701,756,809,709,930,538,939,566,972,525,958,635,921,725,801,798)
+for(let s of [-1,1]) {
+  oval(ink,565+s*145,702,103,134,s*.27)
+  oval(gold,565+s*145,702,96,128,s*.27)
 }
-line(398,263,425,218,470,239)
-line(669,221,715,185,750,223)
-oval(407,446,47,19,0xff8a48)
-oval(802,401,41,17,0xff8a48)
-oval(606,512,184,129,light,0,-.09)
-path(ink,4,515,423,538,379,676,394,731,419,615,498,505,471,515,423)
-oval(579,415,36,11,0x996065,0,-.14)
-// Gloss along the bridge and two recessed nostrils
-oval(567,411,13,4,snow,0,-.14)
-oval(561,448,18,10,0x210f20,0,.42)
-oval(667,436,18,10,0x210f20,0,-.49)
-line(615,486,627,522,618,545)
-line(503,541,561,568,618,545,699,556,727,509)
-// Sworn testimony
-path(fur,9,422,920,359,703,215,610,100,576,111,739,139,906,251,949)
-oval(201,655,125,119,fur,8,-.31)
-for(let [x,y] of [[91,616],[141,553],[215,548],[278,591]]){
- oval(x,y,47,63,light,6,-.28)
- oval(x,y,23,32,0x71333a,0,-.28)
+oval(ink,565,587,182,231)
+oval(gold,565,587,174,224)
+for(let s of [-1,1]){
+  const x=565+s*83
+  box(ink,x-61,572,122,255,56)
+  box(light,x-55,566,110,253,51)
+  oval(ink,x,810,77,53)
+  oval(light,x,805,70,51)
+  for(let u of [-21,21])oval(0xbd6524,x+u,836,4,16,.08)
 }
-oval(202,691,77,53,0x71333a,0,-.3)
-oval(189,664,54,52,0x71333a)
-oval(760,842,136,94,light,8)
-line(715,839,691,872,710,901)
-line(792,841,771,872,791,901)
-// Cover split down the front
-path(0xff785e,8,-20,813,235,947,513,911,761,932,1050,756,1050,940,1040,1100,500,1110,-20,1050)
-fill([[45,853],[300,904],[398,882],[470,928],[584,892],[651,913],[995,805],[815,945],[706,941],[553,1010],[444,962],[369,987],[200,931]],ink)
-for(let j=0;j<14;j++)wool(305+j*32,914+25*Math.cos(j*8),46)
-for(let j=0;j<6;j++)wool(356+j*81,161-52*Math.sin(j*.65),82+j%3*10)
-// Upholstery thread dragged up with the paw
-for(let side of [-1,1]){
- for(let j=0;j<7;j++){
-   let x=510+side*(232+32*j),y=951-13*j
-   path(null,3,x,y,x-2,y+13,x+side*11,y+23)
- }
+smooth([0xffdf8c,0xffefbf,0xffc464],430,445,702,445,717,585,680,563,677,666,641,635,575,732,533,661,504,684,468,595,429,622)
+box(ink,409,420,314,88,39)
+box(0xde4141,416,424,300,73,30)
+oval(ink,566,508,41)
+oval([0xfff295,0xffad27],566,505,35)
+star(white,559,494,15)
+// Broad skull and floppy ears
+oval(ink,566,309,217,197)
+oval(gold,566,309,210,191)
+for(let s of [-1,1]){
+  function ear(c,k){
+    const p=[136,174,216,193,303,339,290,420,215,460,171,404,176,281]
+    smooth(c,...p.map((v,i)=>i%2?310+k*(v-310):566+s*(220+k*(v-220))))
+  }
+  ear(ink,1.05)
+  ear([0xffbb46,0xe77a22,0x9f4124],.96)
+  const tuft=(c,...p)=>smooth(c,...p.map((v,i)=>i%2?v:566+s*v))
+  tuft(0xffad3e,186,203,222,230,268,322,230,279,238,305,204,269)
+  tuft(0xb85521,195,330,215,387,239,412,219,409,233,429,199,405)
+  let x=566+s*88
+  oval(ink,x,293,58,68)
+  oval(white,x,294,52,60)
+  oval(0x743522,x+15,283,35,45)
+  oval(0x301f29,x+18,278,29,38)
+  oval(white,x+7,259,12)
+  oval(white,x+30,293,5)
+  oval(0x8f4226,x-s*24,201,33,9,s*.32)
 }
-path(null,3,282,958,163,1030,140,974,126,929,180,951,212,969,155,980,60,1004,28,921)
-path(null,3,761,954,920,1035,913,981,908,942,875,962,837,996,984,960)
-wool(153,770,33)
-wool(193,798,12)
-wool(272,587,15)
-// A strip of coral upholstery snagged between the raised toes.
-path(0xff785e,3,169,592,182,572,180,548,157,523,158,492,171,505,181,490,172,521,198,545,204,574,169,592)
-path(null,2,166,497,138,460,162,445,178,435,179,453,172,468,160,448)
-wool(161,439,13)
-wool(539,977,54)
-wool(643,1000,21)
-wool(50,912,29)
-wool(947,863,22)
-wool(88,344,37)
-wool(951,80,20)
-wool(194,170,15)
-for(let [x,y] of [[552,503],[528,519],[562,525],[689,480],[671,506],[702,496]])
- oval(x,y,4,4,0xc48343)
-for(let [x,y] of [[500,692],[552,731],[620,706],[686,688],[584,769],[742,657]])
- oval(x,y,10,10,0x69cdc1)
-path(null,4,41,524,25,484,49,448)
-path(null,3,77,507,65,482,77,461)
-path(null,4,883,471,933,442,922,386)
-save()
+oval(ink,566,421,103,60)
+oval(0xffd184,566,416,101,58)
+for(let s of [-1,1]){
+  oval(ink,566+s*53,387,76,61)
+  oval([0xffedbb,0xffdb91],566+s*53,380,77,61)
+  for(let [u,v] of [[72,382],[98,390],[81,406]])oval(0xb86936,566+s*u,v,4)
+}
+smooth([0x51313a,0x221c28],504,340,528,321,600,321,628,340,605,378,566,397,527,378)
+oval(0x956463,545,337,23,7,-.14)
+// Ruptured coral cushion
+smooth(ink,-19,588,74,586,260,531,339,488,356,613,405,830,430,922,290,907,102,960,-18,991)
+smooth([0xff9d69,0xed5048,0xa92d47],-16,596,79,594,263,539,329,505,348,620,396,835,415,912,289,897,99,950,-13,978)
+shape(ink,[40,672,142,682,114,633,238,690,302,621,282,721,353,702,260,816,222,767,163,847,168,752])
+line(0xffbc85,6,0,619,104,605,254,563,317,532,329,642,376,825,394,890,309,882)
+for(let i=0;i<8;i++){
+  let x=26+i*38
+  line(0xffdf94,4,x,632-i*10,x+13,629-i*10)
+}
+line(ink,5,287,701,323,665,308,638,339,631,351,653)
+line(ink,5,132,717,93,747,89,790,54,796,49,770,71,768)
+puff(181,721,52)
+puff(256,750,59)
+puff(208,802,74)
+for(let i=0;i<28;i++)puff(random()*1024,932+random()*100,28+random()*60)
+for(let i=0;i<25;i++){
+  let x=random()*1024,y=random()*611
+  if(x<266||x>877||y<95)puff(x,y,8+random()*22)
+}
+for(let [x,y,r] of [[328,864,46],[261,833,29],[78,873,25],[888,855,54],[942,780,31],[431,413,12],[381,473,7],[741,590,24]])puff(x,y,r)
+smooth(0xffcf65,484,154,531,113,518,85,575,110,602,94,596,111,651,153)
+puff(501,123,45)
+puff(472,434,26)
+
+// Box-filter subpixels, then apply PNG Sub prediction.
+const rows=Buffer.alloc(1024*3073)
+for(let y=0;y<1024;y++) {
+  let pos=y*3073
+  rows[pos++]=1
+  const prev=[0,0,0]
+  for(let x=0;x<1024;x++)for(let k=0;k<3;k++){
+    let sum=0
+    for(let j=0;j<S;j++)for(let i=0;i<S;i++)sum+=pixels[((y*S+j)*W+x*S+i)*3+k]
+    const value=Math.round(sum/(S*S))
+    rows[pos++]=value-prev[k]
+    prev[k]=value
+  }
+}
+function uint(x){const b=Buffer.alloc(4);b.writeUInt32BE(x);return b}
+function chunk(name,data){
+  const block=Buffer.concat([Buffer.from(name),data])
+  return Buffer.concat([uint(data.length),block,uint(crc32(block))])
+}
+const png=Buffer.concat([Buffer.from('89504e470d0a1a0a','hex'),
+  chunk('IHDR',Buffer.concat([uint(1024),uint(1024),Buffer.from([8,2,0,0,0])])),
+  chunk('IDAT',deflateSync(rows,{level:9})),chunk('IEND',Buffer.alloc(0))])
+const dir=process.env.OUTPUT_DIR || '/output'
+mkdirSync(dir,{recursive:true})
+writeFileSync(dir+'/entry.png',png)
